@@ -178,7 +178,7 @@ async def _fake_capture(url: str, shot: Path, text: Path, record: CaptureRecord)
 
 async def _fake_visit(url: str, record: WccRecord) -> None:
     record.offered = [{"name": "submit_search_form", "category": "search", "labels": ["Go"]}]
-    del url
+    record.final_url = url
 
 
 async def test_visiting_replaces_refused_and_failed_candidates_in_order(tmp_path: Path) -> None:
@@ -1145,7 +1145,7 @@ async def test_a_wcc_visit_that_lost_the_connection_is_tried_again(tmp_path: Pat
     await visit_candidates(files, _candidates(count=1), **_visiting(visit=broken_page))
     record = load_index(files)["top-1k/001"]
     assert (record.status, record.wcc_complete) == ("captured", False)
-    assert load_wcc(files)["top-1k/001"].error == "limit_exceeded: too many elements"
+    assert load_wcc(files)["top-1k/001"].error == "limit_exceeded"
 
 
 @pytest.mark.parametrize("scheme", ["http", "https"])
@@ -1896,7 +1896,8 @@ async def test_a_redirect_to_a_site_already_kept_is_replaced(tmp_path: Path) -> 
     assert index["top-1k/001"].status == "captured"
     for key in ("top-1k/002", "top-1k/003"):  # by where the first ended, and started
         assert index[key].status == "landed_elsewhere"
-        assert index[key].reason.endswith("the site of top-1k/001")
+        assert index[key].reason.startswith("E4:")
+        assert index[key].final_url == ""
     assert index["top-1k/004"].status == "captured"
 
 
@@ -1959,7 +1960,8 @@ async def test_a_redirect_robots_refuses_is_replaced_before_wcc_visits(
     assert (await visit_candidates(files, _candidates(count=2), **settings))["top-1k"] == 1
     record = load_index(files)["top-1k/001"]
     assert record.status == "landed_elsewhere"
-    assert landed in record.reason and _SHUT_OUT in record.reason
+    assert landed not in record.reason and _SHUT_OUT in record.reason
+    assert record.final_url == "" and not record.documents
     assert record.screenshot == record.text == ""
     assert visited == ["https://c2.test/"]
     assert asked[:2] == ["https://c1.test/", landed]
@@ -1983,7 +1985,9 @@ async def test_a_hop_on_the_way_is_asked_about_as_well(tmp_path: Path) -> None:
     )
     await visit_candidates(files, _candidates(count=1), **settings)
     record = load_index(files)["top-1k/001"]
-    assert record.status == "landed_elsewhere" and "/private" in record.reason
+    assert record.status == "landed_elsewhere" and _SHUT_OUT in record.reason
+    assert asked == ["https://c1.test/", "https://c1.test/private"]
+    assert "/private" not in files.index.read_text(encoding="utf-8")
     assert visited == []
 
 
@@ -2102,21 +2106,41 @@ _PAGE = b"<!doctype html><title>t</title><p>page</p>"
 _PRIVATE_ROBOTS = (200, {}, b"User-agent: *\nDisallow: /private\n")
 
 
-async def _visit_one_real_candidate(base: str, tmp_path: Path) -> tuple[CaptureRecord, list[str]]:
-    """The real robots read and the real capture. Only WCC's visit is a recording."""
+async def _visit_one_real_candidate(
+    base: str, tmp_path: Path, *, refused: str = "", landed: str = ""
+) -> tuple[CaptureRecord, list[str]]:
+    """Check the redirect in memory; it must not survive a refusal on disk."""
     visited: list[str] = []
+    asked: list[str] = []
+
+    def check(url: str) -> str | None:
+        asked.append(url)
+        return guarded_robots_refusal(url, allow_private_network=True)
+
+    async def observe(url: str, shot: Path, text: Path, record: CaptureRecord) -> None:
+        await _private_capture(url, shot, text, record)
+        if landed:
+            assert record.final_url == landed
+
     files = RunFiles(tmp_path)
     await visit_candidates(
         files,
         [Candidate("top-1k", 1, base, 1_000)],
         **_visiting(
-            robots=lambda url: guarded_robots_refusal(url, allow_private_network=True),
-            take_capture=_private_capture,
+            robots=check,
+            take_capture=observe,
             visit=_recording_visit(visited),
             landing=_one_host,
         ),
     )
-    return load_index(files)["top-1k/001"], visited
+    record = load_index(files)["top-1k/001"]
+    if refused:
+        assert asked[-1] == refused
+        assert record.status == "landed_elsewhere" and _SHUT_OUT in record.reason
+        assert refused not in files.index.read_text(encoding="utf-8")
+        assert record.final_url == record.title == "" and not record.documents
+        assert not list(files.captures.glob("top-1k-001.*"))
+    return record, visited
 
 
 async def test_a_real_redirect_to_a_refused_path_is_replaced(
@@ -2129,9 +2153,9 @@ async def test_a_real_redirect_to_a_refused_path_is_replaced(
             "/private": (200, {}, _PAGE),
         }
     )
-    record, visited = await _visit_one_real_candidate(base, tmp_path)
-    assert record.status == "landed_elsewhere" and f"{base}/private" in record.reason
-    assert record.final_url == f"{base}/private"
+    _, visited = await _visit_one_real_candidate(
+        base, tmp_path, refused=f"{base}/private", landed=f"{base}/private"
+    )
     assert visited == []
 
 
@@ -2141,8 +2165,7 @@ async def test_a_real_redirect_to_a_site_that_refuses_is_replaced(
     shut = b"User-agent: *\nDisallow: /\n"
     other = serve({"/robots.txt": (200, {}, shut), "/": (200, {}, _PAGE)})
     base = serve({"/robots.txt": (404, {}, b""), "/": (302, {"Location": f"{other}/"}, b"")})
-    record, visited = await _visit_one_real_candidate(base, tmp_path)
-    assert record.status == "landed_elsewhere" and other in record.reason
+    _, visited = await _visit_one_real_candidate(base, tmp_path, refused=f"{other}/")
     assert visited == []
 
 
@@ -2157,9 +2180,9 @@ async def test_a_real_redirect_through_a_refused_path_is_replaced(
             "/open": (200, {}, _PAGE),
         }
     )
-    record, visited = await _visit_one_real_candidate(base, tmp_path)
-    assert record.status == "landed_elsewhere" and f"{base}/private" in record.reason
-    assert record.final_url == f"{base}/open"
+    _, visited = await _visit_one_real_candidate(
+        base, tmp_path, refused=f"{base}/private", landed=f"{base}/open"
+    )
     assert visited == []
 
 
@@ -2175,9 +2198,9 @@ async def test_a_real_redirect_by_script_through_a_refused_path_is_replaced(
             "/open": (200, {"Content-Type": "text/html"}, _PAGE),
         }
     )
-    record, visited = await _visit_one_real_candidate(base, tmp_path)
-    assert record.status == "landed_elsewhere" and f"{base}/private" in record.reason
-    assert record.final_url == f"{base}/open"
+    _, visited = await _visit_one_real_candidate(
+        base, tmp_path, refused=f"{base}/private", landed=f"{base}/open"
+    )
     assert visited == []
 
 

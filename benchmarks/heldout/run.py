@@ -23,11 +23,12 @@ import asyncio
 import hashlib
 import json
 import platform
+import shutil
 import ssl
 import subprocess
 import sys
 from collections.abc import Awaitable, Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from http.client import HTTPException, InvalidURL
 from importlib.metadata import version
@@ -727,13 +728,22 @@ async def _visit_one(
     seconds: float,
 ) -> WccRecord | None:
     """Fill in ``record``, and return WCC's result if the visit has one worth keeping."""
-    stem = record.key.replace("/", "-")
-    shot, text = files.captures / f"{stem}.png", files.captures / f"{stem}.txt"
     phase = "robots.txt"
     outcome: WccRecord | None = None
     refused_where_wcc_landed: str | None = None
     limit = asyncio.timeout(seconds)
-    asked = {candidate.url}
+    asked: set[str] = set()
+
+    def excluded(url: str) -> str | None:
+        # The landing rule's explanation includes the host. Keep the rule, not the host.
+        reason = landing(url, kept)
+        if reason is None:
+            return None
+        if reason.startswith("E2:"):
+            return "E2: development domain"
+        if reason.startswith("E4:"):
+            return "E4: site already kept"
+        return "landing excluded"
 
     async def robots_on_the_way(*urls: str) -> str | None:
         """Ask ``robots.txt`` about each address it has not been asked about yet.
@@ -747,66 +757,102 @@ async def _visit_one(
                 asked.add(url)
                 refusal = await asyncio.to_thread(robots, url)
                 if refusal is not None:
-                    return f"redirected to {url}: {refusal}"
+                    # A proxy or redirect error can itself contain the denied address.
+                    if refusal == "robots.txt disallows this path":
+                        return refusal
+                    return "robots.txt refused access"
         return None
 
-    try:
-        async with limit:
-            refusal = await asyncio.to_thread(robots, candidate.url)
-            if refusal is not None:
-                record.status, record.reason = "robots", refusal
-                return None
-            phase = "the capture"
-            record.captured_at = _now()
-            await take_capture(candidate.url, shot, text, record)
-            phase = "robots.txt of where the capture landed"
-            elsewhere = landing(record.final_url, kept) or await robots_on_the_way(
-                *record.documents, record.final_url
-            )
-            if elsewhere is not None:
-                record.status, record.reason = "landed_elsewhere", elsewhere
-                shot.unlink(missing_ok=True)
-                text.unlink(missing_ok=True)
-                return None
-            record.status = "captured"
-            record.screenshot, record.text = shot.name, text.name
-            record.screenshot_sha256 = _sha256(shot) if shot.exists() else ""
-            record.text_sha256 = _sha256(text) if text.exists() else ""
-            phase = "the WCC visit"
-            outcome = WccRecord(record.key, candidate.url, observed_at=_now())
-            await visit(candidate.url, outcome)
-            if outcome.complete:
+    # Keep both the files and the page-derived fields out of the run until both
+    # landings have been checked. Cancellation and exceptions discard the staging area.
+    page = replace(record, documents=[])
+    stem = record.key.replace("/", "-")
+    with TemporaryDirectory(prefix="wcc-heldout-") as staging:
+        shot, text = Path(staging) / f"{stem}.png", Path(staging) / f"{stem}.txt"
+        try:
+            async with limit:
+                refusal = await robots_on_the_way(candidate.url)
+                if refusal is not None:
+                    record.status, record.reason = "robots", refusal
+                    return None
+                phase = "the capture"
+                page.captured_at = _now()
+                await take_capture(candidate.url, shot, text, page)
+                phase = "robots.txt of where the capture landed"
+                if not page.final_url:
+                    record.status, record.reason = "failed", "capture address unknown"
+                    return None
+                elsewhere = excluded(page.final_url) or await robots_on_the_way(
+                    *page.documents, page.final_url
+                )
+                if elsewhere is not None:
+                    record.status, record.reason = "landed_elsewhere", elsewhere
+                    return None
+                phase = "the WCC visit"
+                outcome = WccRecord(record.key, candidate.url, observed_at=_now())
+                await visit(candidate.url, outcome)
+                if outcome.error is not None and is_connection_failure(outcome.error):
+                    record.status, record.reason = "unreachable", "the WCC visit: connection failed"
+                    return None
                 phase = "robots.txt of where WCC landed"
-                refused_where_wcc_landed = await robots_on_the_way(outcome.final_url)
-    except SuffixListMismatch:
-        raise
-    except Exception as failed:
-        cut_off = limit.expired()
-        reason = (
-            f"timed out after {seconds:g} s during {phase}"
-            if cut_off
-            else f"{type(failed).__name__}: {failed}"
-        )
-        if isinstance(failed, RobotsUnreachable) and outcome is not None:
-            record.status, record.reason = "unreachable", f"the WCC visit: {reason}"
-            return None
-        if outcome is not None:
-            outcome.error = reason
-        else:
-            connection = isinstance(failed, RobotsUnreachable) or is_connection_failure(reason)
-            record.status = "unreachable" if connection and not cut_off else "failed"
-            record.reason = reason
-            return None
+                if outcome.complete:
+                    if not outcome.final_url:
+                        record.status, record.reason = "failed", "WCC address unknown"
+                        return None
+                    refused_where_wcc_landed = await robots_on_the_way(outcome.final_url)
+                elsewhere = excluded(outcome.final_url) or refused_where_wcc_landed
+                if elsewhere is not None:
+                    record.status = "landed_elsewhere"
+                    record.reason = f"the WCC visit: {elsewhere}"
+                    return None
+        except SuffixListMismatch:
+            raise
+        except Exception as failed:
+            connection = isinstance(failed, RobotsUnreachable) or is_connection_failure(str(failed))
+            if limit.expired():
+                reason = f"timed out after {seconds:g} s during {phase}"
+            elif connection:
+                reason = f"connection failed during {phase}"
+            elif isinstance(failed, ValueError) and phase.startswith("robots.txt"):
+                reason = f"unusable URL during {phase}"
+            else:
+                reason = f"{phase} failed"
+            if outcome is None or phase != "the WCC visit" or connection:
+                record.status = "unreachable" if connection and not limit.expired() else "failed"
+                record.reason = reason
+                return None
+            outcome.error = (
+                f"{failed.code}: {reason}" if isinstance(failed, DriverError) else reason
+            )
 
-    assert outcome is not None
-    if outcome.error is not None and is_connection_failure(outcome.error):
-        record.status, record.reason = "unreachable", f"the WCC visit: {outcome.error}"
-        return None
-    record.wcc_complete = outcome.complete
-    elsewhere = landing(outcome.final_url, kept) or refused_where_wcc_landed
-    if elsewhere is not None:
-        record.status, record.reason = "landed_elsewhere", f"the WCC visit: {elsewhere}"
-    return outcome
+        assert outcome is not None
+        if outcome.error is not None:
+            # Failed visits do not get another robots read. Never publish partial
+            # extraction or a driver message, even when the capture itself was allowed.
+            if (outcome.final_url and outcome.final_url not in asked) or outcome.error.startswith(
+                ("navigation_blocked:", "session_failed:")
+            ):
+                record.status, record.reason = "failed", "WCC access not confirmed"
+                return None
+            error = "the WCC visit failed"
+            if limit.expired():
+                error = f"timed out after {seconds:g} s during {phase}"
+            elif outcome.error.startswith("limit_exceeded:"):
+                error = "limit_exceeded"
+            outcome = WccRecord(record.key, candidate.url, error=error)
+
+        record.screenshot_sha256 = _sha256(shot) if shot.exists() else ""
+        record.text_sha256 = _sha256(text) if text.exists() else ""
+        for path in (shot, text):
+            if path.exists():
+                shutil.move(path, files.captures / path.name)
+        record.status = "captured"
+        record.captured_at, record.title = page.captured_at, page.title
+        record.http_status = page.http_status
+        record.final_url, record.documents = page.final_url, page.documents
+        record.screenshot, record.text = shot.name, text.name
+        record.wcc_complete = outcome.complete
+        return outcome
 
 
 async def visit_candidates(
@@ -881,6 +927,13 @@ async def visit_candidates(
         if outcome is not None:
             results[key] = outcome
             _write(files.wcc, list(results.values()))
+        else:
+            # A retry must not inherit artifacts left by an interrupted earlier attempt.
+            stem = key.replace("/", "-")
+            for suffix in ("png", "txt"):
+                (files.captures / f"{stem}.{suffix}").unlink(missing_ok=True)
+            if results.pop(key, None) is not None:
+                _write(files.wcc, list(results.values()))
         index[key] = record
         _write(files.index, list(index.values()))
         log(f"    {record.status} {record.reason[:80]}")
