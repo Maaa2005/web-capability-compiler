@@ -1144,8 +1144,9 @@ async def test_a_wcc_visit_that_lost_the_connection_is_tried_again(tmp_path: Pat
     assert load_wcc(files) == {}
     await visit_candidates(files, _candidates(count=1), **_visiting(visit=broken_page))
     record = load_index(files)["top-1k/001"]
-    assert (record.status, record.wcc_complete) == ("captured", False)
-    assert load_wcc(files)["top-1k/001"].error == "limit_exceeded"
+    assert (record.status, record.wcc_complete) == ("failed", False)
+    assert record.reason == "WCC address unknown"
+    assert not load_wcc(files) and not list(files.captures.glob("top-1k-001.*"))
 
 
 @pytest.mark.parametrize("scheme", ["http", "https"])
@@ -1688,9 +1689,10 @@ async def test_a_wcc_visit_that_never_returns_is_recorded_and_not_counted(tmp_pa
     files = RunFiles(tmp_path)
     settings = _visiting(visit=_never, candidate_timeout=0.2, per_stratum=1)
     assert (await visit_candidates(files, _candidates(count=1), **settings))["top-1k"] == 0
-    assert load_index(files)["top-1k/001"].status == "captured"
-    assert load_index(files)["top-1k/001"].wcc_complete is False
-    assert load_wcc(files)["top-1k/001"].error == "timed out after 0.2 s during the WCC visit"
+    record = load_index(files)["top-1k/001"]
+    assert record.status == "failed" and not record.wcc_complete
+    assert record.reason == "timed out after 0.2 s during the WCC visit"
+    assert not load_wcc(files) and not list(files.captures.glob("top-1k-001.*"))
 
 
 async def test_a_robots_read_that_never_returns_costs_one_candidate(tmp_path: Path) -> None:
@@ -1723,11 +1725,9 @@ async def test_a_page_that_hangs_the_browser_is_cut_off_and_the_run_goes_on(
     await visit_candidates(files, candidates, **settings, candidate_timeout=6)
     assert time.monotonic() - started < 40
     record = load_index(files)["top-1k/001"]
-    if phase == "the capture":
-        assert record.status == "failed"
-        assert record.reason == "timed out after 6 s during the capture"
-    else:
-        assert load_wcc(files)["top-1k/001"].error == "timed out after 6 s during the WCC visit"
+    assert record.status == "failed"
+    assert record.reason == f"timed out after 6 s during {phase}"
+    assert not load_wcc(files) and not list(files.captures.glob("top-1k-001.*"))
 
 
 async def test_a_browser_that_will_not_close_does_not_hold_up_the_run(

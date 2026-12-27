@@ -199,6 +199,10 @@ class WccRecord:
     refused_codes: list[str] = field(default_factory=list)
     refused_above_low: int = 0
 
+    def __post_init__(self) -> None:
+        # Transient evidence for the retention check, not a field in asdict()/results.json.
+        self.documents: list[str] = []
+
     @property
     def complete(self) -> bool:
         return self.error is None
@@ -261,6 +265,27 @@ _VISIBLE_TEXT = """(element) => {
   const labels = Array.from(element.labels || []).map((label) => label.innerText || '');
   return labels.join(' ').trim() || element.getAttribute('placeholder') || '';
 }"""
+
+
+@dataclass
+class _WccDocumentTrace:
+    """Collect top-level requests and responses via the driver's DocumentAdmission.
+
+    A second visit can take a different route even to the same final URL. As for
+    the capture, robots.txt is checked afterwards, once per distinct address.
+    """
+
+    documents: list[str]
+
+    async def admit(
+        self, url: str, *, allow_private_network: bool, redirected_from: str | None = None
+    ) -> None:
+        if redirected_from is not None:
+            self.documents.append(redirected_from)
+        self.documents.append(url)
+
+    def observe(self, url: str, status: int, retry_after: str | None) -> None:
+        self.documents.append(url)
 
 
 class _VisibleTextDriver(PlaywrightDriver):
@@ -442,12 +467,16 @@ async def wcc_visit(url: str, record: WccRecord, *, allow_private_network: bool 
     driver = _VisibleTextDriver(
         UrlPolicy(),
         DriverSettings(allow_private_network=allow_private_network, limits=ResourceLimits()),
+        admission=_WccDocumentTrace(record.documents),
     )
     store_directory = TemporaryDirectory(prefix="wcc-heldout-")
     store = Store(Path(store_directory.name) / "wcc.sqlite3")
     try:
         coordinator = Coordinator(driver, store, enricher=Enricher())
         session = await coordinator.open_session(OpenSessionRequest(url=url))
+        if not record.documents:
+            record.error = "session_failed: WCC document trace unavailable"
+            return
         elements = await driver.extract_elements(session.session_id)
         record.interactive_elements = len(elements)
         record.forms_seen = len({e.form_key for e in elements if e.form_key})
@@ -730,9 +759,8 @@ async def _visit_one(
     """Fill in ``record``, and return WCC's result if the visit has one worth keeping."""
     phase = "robots.txt"
     outcome: WccRecord | None = None
-    refused_where_wcc_landed: str | None = None
     limit = asyncio.timeout(seconds)
-    asked: set[str] = set()
+    allowed: set[str] = set()
 
     def excluded(url: str) -> str | None:
         # The landing rule's explanation includes the host. Keep the rule, not the host.
@@ -753,14 +781,16 @@ async def _visit_one(
         keeping the capture, and the WCC visit.
         """
         for url in urls:
-            if url and url not in asked:
-                asked.add(url)
+            if not url.strip():
+                raise ValueError("unknown document address")
+            if url not in allowed:
                 refusal = await asyncio.to_thread(robots, url)
                 if refusal is not None:
                     # A proxy or redirect error can itself contain the denied address.
                     if refusal == "robots.txt disallows this path":
                         return refusal
                     return "robots.txt refused access"
+                allowed.add(url)
         return None
 
     # Keep both the files and the page-derived fields out of the run until both
@@ -791,16 +821,21 @@ async def _visit_one(
                 phase = "the WCC visit"
                 outcome = WccRecord(record.key, candidate.url, observed_at=_now())
                 await visit(candidate.url, outcome)
+                if limit.expired():  # Even if the visit swallowed cancellation during cleanup.
+                    raise TimeoutError
                 if outcome.error is not None and is_connection_failure(outcome.error):
                     record.status, record.reason = "unreachable", "the WCC visit: connection failed"
                     return None
                 phase = "robots.txt of where WCC landed"
-                if outcome.complete:
-                    if not outcome.final_url:
-                        record.status, record.reason = "failed", "WCC address unknown"
-                        return None
-                    refused_where_wcc_landed = await robots_on_the_way(outcome.final_url)
-                elsewhere = excluded(outcome.final_url) or refused_where_wcc_landed
+                if not outcome.final_url:
+                    record.status, record.reason = "failed", "WCC address unknown"
+                    return None
+                refusal = (
+                    await robots_on_the_way(*outcome.documents, outcome.final_url)
+                    if outcome.complete
+                    else None
+                )
+                elsewhere = excluded(outcome.final_url) or refusal
                 if elsewhere is not None:
                     record.status = "landed_elsewhere"
                     record.reason = f"the WCC visit: {elsewhere}"
@@ -817,27 +852,25 @@ async def _visit_one(
                 reason = f"unusable URL during {phase}"
             else:
                 reason = f"{phase} failed"
-            if outcome is None or phase != "the WCC visit" or connection:
-                record.status = "unreachable" if connection and not limit.expired() else "failed"
-                record.reason = reason
-                return None
-            outcome.error = (
-                f"{failed.code}: {reason}" if isinstance(failed, DriverError) else reason
-            )
+            # A visit that never returned did not finish reporting its route.
+            record.status = "unreachable" if connection and not limit.expired() else "failed"
+            record.reason = reason
+            return None
 
         assert outcome is not None
+        # Failed visits get no extra robots read. Check the entire route again at
+        # publication in case the driver reported another hop while we were waiting.
+        if (
+            outcome.final_url not in allowed
+            or not allowed.issuperset(outcome.documents)
+            or (outcome.error or "").startswith(("navigation_blocked:", "session_failed:"))
+        ):
+            record.status, record.reason = "failed", "WCC access not confirmed"
+            return None
         if outcome.error is not None:
-            # Failed visits do not get another robots read. Never publish partial
-            # extraction or a driver message, even when the capture itself was allowed.
-            if (outcome.final_url and outcome.final_url not in asked) or outcome.error.startswith(
-                ("navigation_blocked:", "session_failed:")
-            ):
-                record.status, record.reason = "failed", "WCC access not confirmed"
-                return None
+            # Never publish partial extraction or a driver message.
             error = "the WCC visit failed"
-            if limit.expired():
-                error = f"timed out after {seconds:g} s during {phase}"
-            elif outcome.error.startswith("limit_exceeded:"):
+            if outcome.error.startswith("limit_exceeded:"):
                 error = "limit_exceeded"
             outcome = WccRecord(record.key, candidate.url, error=error)
 

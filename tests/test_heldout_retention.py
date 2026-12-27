@@ -7,8 +7,11 @@ import hashlib
 import json
 import threading
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
 
 import pytest
+from benchmarks.heldout import run as run_module
 from benchmarks.heldout.run import (
     Capture,
     CaptureRecord,
@@ -29,6 +32,7 @@ CANDIDATE = Candidate("top-1k", 1, "https://fixture.test", 1_000)
 KEY = key_of(CANDIDATE)
 HOP = "https://derived.test/first"
 FINAL = "https://derived.test/last"
+WCC_HOP = "https://derived.test/wcc-only-hop"
 WCC = "https://derived.test/wcc"
 
 
@@ -42,6 +46,7 @@ async def _capture(url: str, shot: Path, text: Path, record: CaptureRecord) -> N
 
 
 async def _visit(url: str, record: WccRecord) -> None:
+    record.documents = [url, WCC_HOP, HOP, WCC_HOP, WCC]
     record.final_url = WCC
     record.offered = [{"labels": ["derived label"], "names": ["derived name"]}]
     record.result_list = ["derived result"]
@@ -94,7 +99,7 @@ def _assert_discarded(files: RunFiles, status: str, logs: list[str]) -> None:
             assert b"derived" not in path.read_bytes()
 
 
-@pytest.mark.parametrize("where", [CANDIDATE.url, HOP, FINAL, WCC])
+@pytest.mark.parametrize("where", [CANDIDATE.url, HOP, FINAL, WCC_HOP, WCC])
 @pytest.mark.parametrize("problem", ["refused", "unreachable", "malformed"])
 async def test_no_artifacts_when_permission_fails(tmp_path: Path, where: str, problem: str) -> None:
     files = RunFiles(tmp_path)
@@ -117,9 +122,9 @@ async def test_no_artifacts_when_permission_fails(tmp_path: Path, where: str, pr
         await _visit(url, record)
 
     assert await _run(files, logs, robots=robots, visit=visit) == 0
-    order = [CANDIDATE.url, HOP, FINAL, WCC]
+    order = [CANDIDATE.url, HOP, FINAL, WCC_HOP, WCC]
     assert asked == order[: order.index(where) + 1]
-    assert visited == ([CANDIDATE.url] if where == WCC else [])
+    assert visited == ([CANDIDATE.url] if where in (WCC_HOP, WCC) else [])
     status = {
         "refused": "robots" if where == CANDIDATE.url else "landed_elsewhere",
         "unreachable": "unreachable",
@@ -128,7 +133,7 @@ async def test_no_artifacts_when_permission_fails(tmp_path: Path, where: str, pr
     _assert_discarded(files, status, logs)
 
 
-@pytest.mark.parametrize("where", [FINAL, WCC])
+@pytest.mark.parametrize("where", [FINAL, WCC_HOP, WCC])
 async def test_pending_files_are_not_published_on_timeout(tmp_path: Path, where: str) -> None:
     files = RunFiles(tmp_path)
     release = threading.Event()
@@ -168,6 +173,7 @@ async def test_unchecked_wcc_failure_or_partial_capture_leaves_nothing(tmp_path:
 
     async def broken(url: str, record: WccRecord) -> None:
         await _visit(url, record)
+        record.documents = [url]
         record.error = "derived error"
 
     for capture in (partial, _capture):
@@ -189,6 +195,7 @@ async def test_unknown_address_or_blocked_navigation_discards_both_visits(
     async def visit(url: str, record: WccRecord) -> None:
         await _visit(url, record)
         record.final_url = "" if failure == "wcc" else url
+        record.documents = [url]
         if failure in ("navigation_blocked", "session_failed"):
             record.error = f"{failure}: derived driver message"
 
@@ -196,6 +203,102 @@ async def test_unknown_address_or_blocked_navigation_discards_both_visits(
     logs: list[str] = []
     assert await _run(files, logs, take_capture=capture, visit=visit) == 0
     _assert_discarded(files, "failed", logs)
+
+
+@pytest.mark.parametrize("failure", ["timeout", "swallowed", "raised", "unknown", "unchecked_hop"])
+async def test_unconfirmed_wcc_failure_discards_both_visits(tmp_path: Path, failure: str) -> None:
+    files = RunFiles(tmp_path)
+    logs: list[str] = []
+    asked: list[str] = []
+
+    async def broken(url: str, record: WccRecord) -> None:
+        await _visit(url, record)
+        record.final_url = ""
+        if failure != "unchecked_hop":
+            record.documents = [url]
+        if failure in ("timeout", "swallowed"):
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                if failure == "timeout":
+                    raise
+                record.final_url = FINAL
+                return
+        if failure == "raised":
+            raise RuntimeError("derived error")
+        if failure == "unchecked_hop":
+            record.final_url = FINAL  # Both endpoints are permitted, but not the whole route.
+        record.error = "limit_exceeded: derived error"
+
+    assert await _run(files, logs, robots=asked.append, visit=broken, seconds=0.2) == 0
+    assert asked == [CANDIDATE.url, HOP, FINAL]
+    _assert_discarded(files, "failed", logs)
+    if failure in ("timeout", "swallowed"):
+        assert load_index(files)[KEY].reason == "timed out after 0.2 s during the WCC visit"
+
+
+async def test_confirmed_route_failure_keeps_only_the_allowed_capture(tmp_path: Path) -> None:
+    files = RunFiles(tmp_path)
+    asked: list[str] = []
+
+    async def broken(url: str, record: WccRecord) -> None:
+        await _visit(url, record)
+        record.documents = [url, FINAL, HOP, FINAL]
+        record.final_url = FINAL
+        record.error = "limit_exceeded: derived driver message"
+
+    assert await _run(files, [], robots=asked.append, visit=broken) == 0
+    assert asked == [CANDIDATE.url, HOP, FINAL]
+    record = load_index(files)[KEY]
+    assert record.status == "captured" and not record.wcc_complete
+    assert (files.captures / record.screenshot).is_file()
+    assert (files.captures / record.text).is_file()
+    assert load_wcc(files)[KEY] == WccRecord(KEY, CANDIDATE.url, error="limit_exceeded")
+
+
+@pytest.mark.parametrize("mode", ["allowed", "refused", "unobserved"])
+async def test_wcc_visit_tracks_its_own_route_to_the_same_landing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    # Exercise wcc_visit's actual driver wiring, without opening a session or a store.
+    class Coordinator:
+        def __init__(self, driver: run_module._VisibleTextDriver, *args: object, **kw: object):
+            self.trace = driver.admission
+
+        async def open_session(self, request: object) -> SimpleNamespace:
+            if self.trace is not None and mode != "unobserved":
+                for url in (CANDIDATE.url, WCC_HOP, HOP, FINAL):
+                    await self.trace.admit(url, allow_private_network=False)
+                    self.trace.observe(url, 200 if url == FINAL else 302, None)
+            return SimpleNamespace(session_id="synthetic")
+
+        async def inspect_page(self, session_id: str) -> SimpleNamespace:
+            snapshot = SimpleNamespace(url=FINAL, elements=[], collections=[])
+            return SimpleNamespace(snapshot=snapshot, capabilities=[], unbound=[], report=None)
+
+    monkeypatch.setattr(run_module, "Coordinator", Coordinator)
+    monkeypatch.setattr(run_module, "Store", Mock())
+    monkeypatch.setattr(
+        run_module._VisibleTextDriver, "extract_elements", AsyncMock(return_value=[])
+    )
+    monkeypatch.setattr(run_module._VisibleTextDriver, "shutdown", AsyncMock())
+    files = RunFiles(tmp_path)
+    logs: list[str] = []
+    asked: list[str] = []
+
+    def robots(url: str) -> str | None:
+        asked.append(url)
+        return "derived refusal" if mode == "refused" and url == WCC_HOP else None
+
+    count = await _run(files, logs, robots=robots, visit=run_module.wcc_visit)
+    assert asked == [CANDIDATE.url, HOP, FINAL] + ([] if mode == "unobserved" else [WCC_HOP])
+    if mode == "allowed":
+        assert count == 1 and load_wcc(files)[KEY].final_url == FINAL
+        assert "documents" not in json.loads(files.wcc.read_bytes())[0]
+        assert WCC_HOP not in files.wcc.read_text(encoding="utf-8")
+    else:
+        assert count == 0
+        _assert_discarded(files, "failed" if mode == "unobserved" else "landed_elsewhere", logs)
 
 
 async def test_cancellation_discards_staged_files(tmp_path: Path) -> None:
